@@ -153,3 +153,21 @@ def force_weather_now(x_app_pin: str = Header(default="")):
         raise HTTPException(status_code=401, detail="PIN incorrecto")
     fetch_and_transmit_weather()
     return {"ok": True, "message": "Reportes meteorológicos enviados a APRS-IS"}
+@app.get("/api/wx/status")
+def get_wx_status(x_app_pin: str = Header(default="")):
+    if x_app_pin != APP_PIN:
+        raise HTTPException(status_code=401, detail="PIN incorrecto")
+    job = scheduler.get_job("wx_job")
+    return {"auto_enabled": job is not None and job.next_run_time is not None}
+
+@app.post("/api/wx/toggle")
+def toggle_wx_auto(x_app_pin: str = Header(default="")):
+    if x_app_pin != APP_PIN:
+        raise HTTPException(status_code=401, detail="PIN incorrecto")
+    job = scheduler.get_job("wx_job")
+    if job and job.next_run_time is not None:
+        scheduler.pause_job("wx_job")
+        return {"auto_enabled": False}
+    else:
+        scheduler.resume_job("wx_job")
+        return {"auto_enabled": True}
