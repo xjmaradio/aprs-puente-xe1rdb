@@ -1,4 +1,5 @@
 import os
+import re
 import socket
 import time
 from datetime import datetime, timezone
@@ -10,8 +11,8 @@ from pydantic import BaseModel
 from apscheduler.schedulers.background import BackgroundScheduler
 
 # --- CONFIGURACIÓN PRINCIPAL (XE1RDB) ---
-APRS_SERVER = "rotate.aprs2.net"
-APRS_PORT = 14580
+APRS_SERVER = os.getenv("APRS_SERVER", "noam.aprs2.net")
+APRS_PORT = int(os.getenv("APRS_PORT", "14580"))
 LOGIN_CALLSIGN = os.getenv("LOGIN_CALLSIGN", "XE1RDB")
 SOURCE_CALLSIGN = os.getenv("SOURCE_CALLSIGN", "XE1RDB-2")
 APRS_PASSCODE = os.getenv("APRS_PASSCODE", "24247")
@@ -24,39 +25,41 @@ WX_STATIONS = [
     {"name": "WX-XOCHI",  "lat": 18.7811, "lon": -99.2308, "city": "Xochitepec"},
 ]
 
-# --- FUNCIONES DE PROTOCOLO APRS ---
+# Memoria de alertas activas para retransmitirlas cada 10 min y que no desaparezcan
+ACTIVE_ALERTS: dict[str, str] = {}
+LAST_WX_RUN: str = "Aún no ejecutado"
+
 def format_aprs_coords(lat: float, lon: float) -> str:
     lat_dir = "N" if lat >= 0 else "S"
     lon_dir = "E" if lon >= 0 else "W"
     lat_abs, lon_abs = abs(lat), abs(lon)
-    
     lat_deg = int(lat_abs)
     lat_min = (lat_abs - lat_deg) * 60
-    
     lon_deg = int(lon_abs)
     lon_min = (lon_abs - lon_deg) * 60
-    
     return f"{lat_deg:02d}{lat_min:05.2f}{lat_dir}/{lon_deg:03d}{lon_min:05.2f}{lon_dir}"
 
 def send_to_aprs_is(packet: str) -> str:
-    """Abre conexión TCP, autentica y transmite una trama APRS."""
-    login_str = f"user {LOGIN_CALLSIGN} pass {APRS_PASSCODE} vers MorelosAPRS-Bridge 1.0\r\n"
+    """Abre conexión TCP a noam.aprs2.net, autentica y transmite una trama APRS."""
+    login_str = f"user {LOGIN_CALLSIGN.strip()} pass {APRS_PASSCODE.strip()} vers MorelosAPRS 1.1\r\n"
     full_packet = f"{packet.strip()}\r\n"
     
     with socket.create_connection((APRS_SERVER, APRS_PORT), timeout=10) as sock:
-        banner = sock.recv(1024).decode("utf-8", errors="ignore")
+        time.sleep(0.3)
+        sock.recv(1024)
         sock.sendall(login_str.encode("ascii"))
-        time.sleep(0.5)
+        time.sleep(0.6)
         auth_resp = sock.recv(1024).decode("utf-8", errors="ignore")
-        if "unverified" in auth_resp.lower():
-            raise RuntimeError(f"Error de autenticación APRS-IS: {auth_resp.strip()}")
+        if "unverified" in auth_resp.lower() or "invalid" in auth_resp.lower():
+            raise RuntimeError(f"Error de autenticación APRS-IS ({APRS_SERVER}): {auth_resp.strip()}")
         sock.sendall(full_packet.encode("ascii", errors="ignore"))
         time.sleep(0.5)
     return auth_resp.strip()
 
 def fetch_and_transmit_weather():
     """Consulta Open-Meteo y transmite los 3 boletines WX como Objetos APRS."""
-    print(f"[{datetime.now()}] Iniciando ciclo meteorológico automático...")
+    global LAST_WX_RUN
+    print(f"[{datetime.now(timezone.utc)}] Ejecutando reporte meteorológico automático...")
     timestamp = datetime.now(timezone.utc).strftime("%d%H%Mz")
     
     for st in WX_STATIONS:
@@ -70,15 +73,14 @@ def fetch_and_transmit_weather():
             resp = httpx.get(url, timeout=10)
             data = resp.json().get("current", {})
             
-            # Conversiones de Métrico a Imperial APRS
             temp_f = int(round((data.get("temperature_2m", 20.0) * 9 / 5) + 32))
             wind_dir = int(round(data.get("wind_direction_10m", 0))) % 360
             wind_mph = int(round(data.get("wind_speed_10m", 0) * 0.621371))
             gust_mph = int(round(data.get("wind_gusts_10m", 0) * 0.621371))
-            rain_1h = int(round(data.get("precipitation", 0) * 3.93701)) # mm a 1/100 pulgada
+            rain_1h = int(round(data.get("precipitation", 0) * 3.93701))
             humidity = int(round(data.get("relative_humidity_2m", 50)))
             hum_str = "00" if humidity >= 100 else f"{humidity:02d}"
-            pressure = int(round(data.get("surface_pressure", 1013.0) * 10)) # hPa a décimas
+            pressure = int(round(data.get("surface_pressure", 1013.0) * 10))
             
             obj_name = f"{st['name']:<9}"[:9]
             coords = format_aprs_coords(st["lat"], st["lon"])
@@ -90,14 +92,35 @@ def fetch_and_transmit_weather():
             
             packet = f"{SOURCE_CALLSIGN}>APRS,TCPIP*:;{obj_name}*{timestamp}{coords}_{wx_payload} WX {st['city']}"
             send_to_aprs_is(packet)
-            print(f"Transmitido OK: {packet}")
-            time.sleep(3) # Espaciado anti-flood
+            print(f"WX Transmitido OK: {packet}")
+            time.sleep(3)
         except Exception as e:
             print(f"Error transmitiendo clima de {st['city']}: {e}")
+    
+    LAST_WX_RUN = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-# --- PLANIFICADOR CADA 15 MINUTOS ---
+def rebroadcast_active_alerts():
+    """Retransmite cada 10 minutos las alertas activas para que no desaparezcan del mapa."""
+    if not ACTIVE_ALERTS:
+        return
+    print(f"[{datetime.now(timezone.utc)}] Retransmitiendo {len(ACTIVE_ALERTS)} alertas activas...")
+    now_ts = datetime.now(timezone.utc).strftime("%d%H%Mz")
+    for obj_name, pkt in list(ACTIVE_ALERTS.items()):
+        try:
+            # Actualizar marca de tiempo UTC dentro de la trama del objeto
+            updated_pkt = re.sub(r"\*\d{6}z", f"*{now_ts}", pkt, count=1)
+            send_to_aprs_is(updated_pkt)
+            print(f"Alerta retransmitida OK: {obj_name}")
+            time.sleep(2)
+        except Exception as e:
+            print(f"Error retransmitiendo alerta {obj_name}: {e}")
+
+# --- PLANIFICADOR AUTOMÁTICO ---
 scheduler = BackgroundScheduler()
-scheduler.add_job(fetch_and_transmit_weather, "interval", minutes=15, id="wx_job")
+# Se ejecuta inmediatamente al encender y luego cada 15 minutos
+scheduler.add_job(fetch_and_transmit_weather, "interval", minutes=15, next_run_time=datetime.now(timezone.utc), id="wx_job")
+# Retransmite alertas activas cada 10 minutos para que sigan visibles en aprs.fi
+scheduler.add_job(rebroadcast_active_alerts, "interval", minutes=10, id="alerts_beacon_job")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -107,7 +130,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Puente APRS-IS XE1RDB-2", lifespan=lifespan)
 
-# Permitir conexiones desde Lovable y cualquier navegador
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -119,20 +141,23 @@ app.add_middleware(
 class PacketRequest(BaseModel):
     packet: str
 
-# --- ENDPOINTS DE LA API ---
 @app.get("/ping")
 def health_check():
-    """Ruta pública para UptimeRobot (mantiene despierto el servidor)."""
-    return {"status": "ok", "callsign": SOURCE_CALLSIGN}
+    """Ruta pública para UptimeRobot."""
+    return {
+        "status": "ok",
+        "callsign": SOURCE_CALLSIGN,
+        "server": APRS_SERVER,
+        "last_wx_run": LAST_WX_RUN,
+        "active_alerts_count": len(ACTIVE_ALERTS),
+    }
 
 @app.post("/api/transmit")
 def transmit_alert(req: PacketRequest, x_app_pin: str = Header(default="")):
-    """Recibe una trama desde Lovable y la envía a APRS-IS."""
     if x_app_pin != APP_PIN:
         raise HTTPException(status_code=401, detail="PIN incorrecto")
     
     packet = req.packet.strip()
-    # Asegurar que la trama salga con el indicativo autorizado
     if not packet.startswith(f"{SOURCE_CALLSIGN}>"):
         if ">" in packet:
             _, body = packet.split(">", 1)
@@ -142,23 +167,38 @@ def transmit_alert(req: PacketRequest, x_app_pin: str = Header(default="")):
             
     try:
         server_msg = send_to_aprs_is(packet)
+        
+        # Detectar si es creación (*) o eliminación (_) de objeto para gestionar la repetición automática
+        match_create = re.search(r":;(.{9})\*", packet)
+        match_delete = re.search(r":;(.{9})_", packet)
+        if match_create:
+            obj_id = match_create.group(1)
+            ACTIVE_ALERTS[obj_id] = packet
+        elif match_delete:
+            obj_id = match_delete.group(1)
+            ACTIVE_ALERTS.pop(obj_id, None)
+            
         return {"ok": True, "transmitted": packet, "server_response": server_msg}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/wx/force")
 def force_weather_now(x_app_pin: str = Header(default="")):
-    """Permite forzar el envío del clima manualmente."""
     if x_app_pin != APP_PIN:
         raise HTTPException(status_code=401, detail="PIN incorrecto")
     fetch_and_transmit_weather()
     return {"ok": True, "message": "Reportes meteorológicos enviados a APRS-IS"}
+
 @app.get("/api/wx/status")
 def get_wx_status(x_app_pin: str = Header(default="")):
     if x_app_pin != APP_PIN:
         raise HTTPException(status_code=401, detail="PIN incorrecto")
     job = scheduler.get_job("wx_job")
-    return {"auto_enabled": job is not None and job.next_run_time is not None}
+    return {
+        "auto_enabled": job is not None and job.next_run_time is not None,
+        "last_wx_run": LAST_WX_RUN,
+        "active_alerts": len(ACTIVE_ALERTS),
+    }
 
 @app.post("/api/wx/toggle")
 def toggle_wx_auto(x_app_pin: str = Header(default="")):
