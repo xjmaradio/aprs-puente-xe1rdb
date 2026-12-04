@@ -116,11 +116,12 @@ def rebroadcast_active_alerts():
             print(f"Error retransmitiendo alerta {obj_name}: {e}")
 
 # --- PLANIFICADOR AUTOMÁTICO ---
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(timezone="UTC")
 # Se ejecuta inmediatamente al encender y luego cada 15 minutos
 scheduler.add_job(fetch_and_transmit_weather, "interval", minutes=15, next_run_time=datetime.now(timezone.utc), id="wx_job")
 # Retransmite alertas activas cada 10 minutos para que sigan visibles en aprs.fi
 scheduler.add_job(rebroadcast_active_alerts, "interval", minutes=10, id="alerts_beacon_job")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
