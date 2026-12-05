@@ -10,12 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from apscheduler.schedulers.background import BackgroundScheduler
 
-# --- CONFIGURACIÓN PRINCIPAL (XE1JMA) ---
+# --- CONFIGURACIÓN PRINCIPAL (XE1RBD) ---
 APRS_SERVER = os.getenv("APRS_SERVER", "noam.aprs2.net")
 APRS_PORT = int(os.getenv("APRS_PORT", "14580"))
-LOGIN_CALLSIGN = os.getenv("LOGIN_CALLSIGN", "XE1JMA")
-SOURCE_CALLSIGN = os.getenv("SOURCE_CALLSIGN", "XE1JMA-2")
-APRS_PASSCODE = os.getenv("APRS_PASSCODE", "22444")
+LOGIN_CALLSIGN = os.getenv("LOGIN_CALLSIGN", "XE1RDB")
+SOURCE_CALLSIGN = os.getenv("SOURCE_CALLSIGN", "XE1RDB-2")
+APRS_PASSCODE = os.getenv("APRS_PASSCODE", "24247")
 APP_PIN = os.getenv("APP_PIN", "2027")
 
 WX_STATIONS = [
