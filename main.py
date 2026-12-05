@@ -10,12 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from apscheduler.schedulers.background import BackgroundScheduler
 
-# --- CONFIGURACIÓN PRINCIPAL (XE1RDB) ---
+# --- CONFIGURACIÓN PRINCIPAL (XE1JMA) ---
 APRS_SERVER = os.getenv("APRS_SERVER", "noam.aprs2.net")
 APRS_PORT = int(os.getenv("APRS_PORT", "14580"))
-LOGIN_CALLSIGN = os.getenv("LOGIN_CALLSIGN", "XE1RDB")
-SOURCE_CALLSIGN = os.getenv("SOURCE_CALLSIGN", "XE1RDB-2")
-APRS_PASSCODE = os.getenv("APRS_PASSCODE", "24247")
+LOGIN_CALLSIGN = os.getenv("LOGIN_CALLSIGN", "XE1JMA")
+SOURCE_CALLSIGN = os.getenv("SOURCE_CALLSIGN", "XE1JMA-2")
+APRS_PASSCODE = os.getenv("APRS_PASSCODE", "22444")
 APP_PIN = os.getenv("APP_PIN", "2027")
 
 WX_STATIONS = [
@@ -55,8 +55,8 @@ def send_to_aprs_is(packet: str) -> str:
     return auth_resp.strip()
 
 def get_weather_data(lat: float, lon: float) -> dict:
-    """Descarga datos actuales con User-Agent válido para evitar bloqueos en nube."""
-    headers = {"User-Agent": "MorelosAPRS-WeatherStation/1.0 (XE1RDB)"}
+    """Descarga datos actuales desde la URL oficial de la API de Open-Meteo."""
+    headers = {"User-Agent": f"MorelosAPRS-WeatherStation/1.0 ({LOGIN_CALLSIGN})"}
     url = (
         f"https://open-meteo.com?"
         f"latitude={lat}&longitude={lon}"
@@ -134,7 +134,7 @@ async def lifespan(app: FastAPI):
     yield
     scheduler.shutdown()
 
-app = FastAPI(title="Puente APRS-IS XE1RDB-2", lifespan=lifespan)
+app = FastAPI(title="Puente APRS-IS XE1JMA-2", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -147,7 +147,7 @@ app.add_middleware(
 class PacketRequest(BaseModel):
     packet: str
 
-@app.get("/ping")
+@app.api_route("/ping", methods=["GET", "HEAD"])
 def health_check():
     return {
         "status": "ok",
@@ -198,6 +198,7 @@ def get_wx_status(x_app_pin: str = Header(default="")):
         "auto_enabled": job is not None and job.next_run_time is not None,
         "last_wx_run": LAST_WX_RUN,
         "active_alerts": len(ACTIVE_ALERTS),
+        "active_alerts_count": len(ACTIVE_ALERTS),
     }
 
 @app.post("/api/wx/toggle")
@@ -205,9 +206,12 @@ def toggle_wx_auto(x_app_pin: str = Header(default="")):
     if x_app_pin != APP_PIN:
         raise HTTPException(status_code=401, detail="PIN incorrecto")
     job = scheduler.get_job("wx_job")
-    if job and job.next_run_time is not None:
-        scheduler.pause_job("wx_job")
-        return {"auto_enabled": False}
+    if job is None:
+        raise HTTPException(status_code=404, detail="Tarea WX no encontrada")
+    if job.next_run_time is not None:
+        job.pause()
+        enabled = False
     else:
-        scheduler.resume_job("wx_job")
-        return {"auto_enabled": True}
+        job.resume()
+        enabled = True
+    return {"ok": True, "auto_enabled": enabled}
